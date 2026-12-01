@@ -8,13 +8,13 @@
 
 ```
 wtr · windows traceroute (iphlpapi)   27 Nov 2026 12:11:23
-1.1.1.1  via Ethernet (if 17)
+1.1.1.1 (one.one.one.one)  via Ethernet (if 17)
 H   Host                                            AS  %Loss  Drop  Sent   Last    Avg
 1   192.168.1.254                                    ?    0.0     0     2    0.4     0.4
 2   ???                                              ?  100.0     2     2       -       -
 3   178.218.106.76                             AS49350    0.0     0     2    1.9     1.9
-4   vas-cr12-eth-trunk29.4014.kna.mts-intern... AS8359    0.0     0     2    1.9     3.5
-5   push-cr11-eth-trunk1.khb.mts-internet.net   AS8359    0.0     0     2    6.9     7.3
+4   195.34.58.122 (vas-cr12-eth-trunk29.4014.kn... AS8359    0.0     0     2    1.9     3.5
+5   212.188.55.184 (push-cr11-eth-trunk1.khb.mt... AS8359    0.0     0     2    6.9     7.3
 Keys: q — exit · n — names · a — ASN · j — jitter
 ```
 

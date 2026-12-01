@@ -38,7 +38,7 @@ func asnCell(h trace.HopView) string {
 	return "?"
 }
 
-// hostCell builds the "Host" cell: name (address) + error flags.
+// hostCell builds the "Host" cell: address (name) + error flags.
 func hostCell(h trace.HopView, o Options) string {
 	var b strings.Builder
 	addr := netip.Addr{}
@@ -53,7 +53,7 @@ func hostCell(h trace.HopView, o Options) string {
 	case !addr.IsValid():
 		b.WriteString("???")
 	case o.ShowNames && name != "":
-		fmt.Fprintf(&b, "%s (%s)", name, addr)
+		fmt.Fprintf(&b, "%s (%s)", addr, name)
 	default:
 		b.WriteString(addr.String())
 	}
@@ -77,7 +77,7 @@ func Frame(v trace.View, cols, rows int, o Options) string {
 	// Header.
 	host := v.Target.String()
 	if v.TargetName != "" && o.ShowNames {
-		host = fmt.Sprintf("%s (%s)", v.TargetName, v.Target)
+		host = fmt.Sprintf("%s (%s)", v.Target, v.TargetName)
 	}
 	sent, lost := 0, 0
 	for _, h := range v.Hops {

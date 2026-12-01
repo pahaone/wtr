@@ -54,10 +54,14 @@ func TestFrameLayout(t *testing.T) {
 	v := sampleView()
 	frame := Frame(v, 110, 24, Options{ShowNames: true})
 
-	for _, want := range []string{"%Loss", "Sent", "StDev", "example.com", "192.168.1.1", "H   "} {
+	for _, want := range []string{"%Loss", "Sent", "StDev", "93.184.216.34 (example.com)", "192.168.1.1 (router.lan)", "192.168.1.1", "H   "} {
 		if !strings.Contains(frame, want) {
 			t.Errorf("frame is missing %q:\n%s", want, frame)
 		}
+	}
+	// The address must come first, the name after it in parentheses.
+	if strings.Contains(frame, "example.com (93.184.216.34)") {
+		t.Error("the old name-before-address order leaked into the frame")
 	}
 	lines := strings.Split(strings.TrimRight(frame, "\n"), "\n")
 	// 2 header lines + column titles + 3 hops + hint.
@@ -125,7 +129,7 @@ func TestReportFormat(t *testing.T) {
 	if !strings.Contains(rep, "HOSTS:") {
 		t.Error("no HOSTS: line")
 	}
-	for _, want := range []string{"  1.|-- ", "  3.|-- ", "|-- example.com"} {
+	for _, want := range []string{"  1.|-- ", "  3.|-- ", "|-- 93.184.216.34 (example.com)", "|-- 192.168.1.1 (router.lan)"} {
 		if !strings.Contains(rep, want) {
 			t.Errorf("the report is missing %q:\n%s", want, rep)
 		}
