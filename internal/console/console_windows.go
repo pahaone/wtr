@@ -16,7 +16,7 @@ const (
 	enableVirtualTerminalProcessing = 0x0004
 	enableProcessedInput            = 0x0001
 	enableLineInput                 = 0x0002
-	enableEchoInput                 = 0x0008
+	enableEchoInput                 = 0x0004 // 0x0008 is ENABLE_WINDOW_INPUT; using it left ECHO on
 	enableVirtualTerminalInput      = 0x0200
 	cpUTF8                          = 65001
 )
@@ -27,8 +27,11 @@ type Console struct {
 	in          windows.Handle
 	origOutMode uint32
 	origInMode  uint32
+	origOutCP   uint32
 	tty         bool
+	inOK        bool // origInMode was read successfully
 	rawSet      bool
+	cpSet       bool
 	restored    bool
 }
 
@@ -48,10 +51,20 @@ func Open() (*Console, error) {
 		// the output stays readable, just without colours and redraw.
 		_ = windows.SetConsoleMode(c.out, mode)
 		// UTF-8, otherwise non-Latin characters in host names turn into mojibake.
-		windows.SetConsoleOutputCP(cpUTF8)
+		// The code page belongs to the whole console session and survives the process:
+		// leaving it at 65001 breaks the shell afterwards (cmd.exe loses its command
+		// history — the up-arrow key stops working), so remember the original one.
+		if cp, err := windows.GetConsoleOutputCP(); err == nil {
+			c.origOutCP = cp
+			if windows.SetConsoleOutputCP(cpUTF8) == nil {
+				c.cpSet = true
+			}
+		}
 	}
 	if c.in != 0 {
-		windows.GetConsoleMode(c.in, &c.origInMode)
+		if windows.GetConsoleMode(c.in, &c.origInMode) == nil {
+			c.inOK = true
+		}
 	}
 	return c, nil
 }
@@ -81,8 +94,19 @@ func (c *Console) Restore() {
 	if c.tty {
 		windows.SetConsoleMode(c.out, c.origOutMode)
 	}
-	if c.rawSet {
-		windows.SetConsoleMode(c.in, c.origInMode)
+	if c.inOK {
+		// ENABLE_VIRTUAL_TERMINAL_INPUT must never be left set: with that bit on, the
+		// console delivers arrow keys as ESC [ A bytes and cmd.exe prints "^[[A"
+		// instead of recalling command history (PowerShell's PSReadLine manages its own
+		// mode and is unaffected). Clear the bit unconditionally — both to undo what
+		// RawInput did and to repair consoles an earlier or aborted run left polluted,
+		// since the captured origInMode may already contain the bit.
+		windows.SetConsoleMode(c.in, c.origInMode&^enableVirtualTerminalInput)
+	}
+	if c.cpSet {
+		// Put the console code page back, otherwise the shell that spawned us keeps
+		// running with CP 65001 and its command history (up-arrow) stays broken.
+		windows.SetConsoleOutputCP(c.origOutCP)
 	}
 }
 
