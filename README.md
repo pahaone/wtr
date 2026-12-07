@@ -77,7 +77,8 @@ sense — the program switches to the report on its own, exactly like `mtr` does
 > e.g. `wtr -i 500ms -t 1s example.com`.
 
 Keys in the TUI: `q` — quit, `n` — show/hide names, `a` — the `AS` column
-(ASN values are collected only when started with `-a`), `j` — jitter.
+(toggling it on starts collecting ASN values on the fly; with `-n` there is no
+DNS at all, so the column stays `?`), `j` — jitter.
 
 Exit codes: `0` — success (including `--help`/`--version`), `1` — execution error
 (no route, handle could not be opened), `2` — an error in the arguments.

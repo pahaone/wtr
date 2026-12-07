@@ -30,7 +30,8 @@ type colSpec struct {
 }
 
 // asnCell is the AS column cell: "?" means the ASN was not requested or has not been
-// resolved yet (ASN data is collected only when running with --aslookup).
+// resolved yet (ASN data is collected when running with --aslookup or after toggling
+// the key "a" in the interactive mode).
 func asnCell(h trace.HopView) string {
 	if len(h.Asns) > 0 && h.Asns[0] != "" {
 		return h.Asns[0]

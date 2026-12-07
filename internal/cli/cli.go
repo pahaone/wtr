@@ -106,7 +106,7 @@ func Run(args []string) int {
 
 	switch m {
 	case modeInteractive:
-		return interactive(runCtx, cancelRun, eng, con, ropts, runDone)
+		return interactive(runCtx, cancelRun, eng, con, dns, ropts, runDone)
 	case modeJSON:
 		<-runDone
 		flushDNS(dns)
@@ -181,7 +181,7 @@ func paint(w io.Writer, frame string) {
 	fmt.Fprintf(w, "\x1b[H%s\x1b[J", frame)
 }
 
-func interactive(ctx context.Context, stopRun context.CancelFunc, eng *trace.Engine, con *console.Console, o render.Options, done <-chan struct{}) int {
+func interactive(ctx context.Context, stopRun context.CancelFunc, eng *trace.Engine, con *console.Console, dns *dnsx.Resolver, o render.Options, done <-chan struct{}) int {
 	con.RawInput()
 	keys := con.Keys(ctx)
 	out := os.Stdout
@@ -222,7 +222,13 @@ func interactive(ctx context.Context, stopRun context.CancelFunc, eng *trace.Eng
 				o.ShowNames = !o.ShowNames
 				draw()
 			case 'a', 'A':
-				o.ShowASN = !o.ShowASN // the ASN column appears only if the run started with --aslookup
+				o.ShowASN = !o.ShowASN
+				if dns != nil {
+					// Start/stop collecting ASN values on the fly: without -a the
+					// resolver was created with ASNLookup=false and would never query
+					// Team Cymru, leaving the whole column as "?" forever.
+					dns.SetASN(o.ShowASN)
+				}
 				draw()
 			case 'j', 'J':
 				o.Jitter = !o.Jitter

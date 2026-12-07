@@ -110,6 +110,39 @@ func (r *Resolver) Enqueue(a netip.Addr) {
 	}
 }
 
+// SetASN switches ASN collection on or off at runtime (the "a" key in the TUI).
+// Turning it on queues every already-seen address that has no ASN entry yet, so the
+// AS column starts filling immediately instead of only for hops that appear later.
+// Addresses already in the queue are not duplicated; resolveOne skips the PTR lookup
+// for names that are already resolved, so the re-queue costs only the Cymru query.
+func (r *Resolver) SetASN(on bool) {
+	r.mu.Lock()
+	r.asnOn = on
+	var requeue []netip.Addr
+	if on {
+		for a := range r.names {
+			if _, ok := r.asns[a]; ok {
+				continue
+			}
+			r.asns[a] = &entry{}
+			if !r.queued[a] {
+				r.queued[a] = true
+				requeue = append(requeue, a)
+			}
+		}
+	}
+	r.mu.Unlock()
+	for _, a := range requeue {
+		select {
+		case r.queue <- a:
+		default:
+			r.mu.Lock()
+			delete(r.queued, a) // the queue is jammed — try again later
+			r.mu.Unlock()
+		}
+	}
+}
+
 // Name returns the reverse name of an address or "" (still resolving / not found).
 func (r *Resolver) Name(a netip.Addr) string {
 	r.mu.Lock()
@@ -147,17 +180,27 @@ func (r *Resolver) resolveOne(a netip.Addr) {
 	ctx, cancel := context.WithTimeout(r.ctx, r.lookupT)
 	defer cancel()
 
-	names, err := r.res.LookupAddr(ctx, a.String())
-	name := ""
-	if err == nil && len(names) > 0 {
-		name = strings.TrimSuffix(names[0], ".")
-	}
+	// A re-queued address (SetASN) whose name is already resolved only needs the Cymru
+	// query — repeating the PTR lookup would double the DNS traffic for nothing.
 	r.mu.Lock()
-	e := r.names[a]
-	if e != nil {
-		e.value, e.done = name, true
+	needPTR := true
+	if e := r.names[a]; e != nil && e.done {
+		needPTR = false
 	}
 	r.mu.Unlock()
+
+	if needPTR {
+		names, err := r.res.LookupAddr(ctx, a.String())
+		name := ""
+		if err == nil && len(names) > 0 {
+			name = strings.TrimSuffix(names[0], ".")
+		}
+		r.mu.Lock()
+		if e := r.names[a]; e != nil {
+			e.value, e.done = name, true
+		}
+		r.mu.Unlock()
+	}
 
 	if r.asnOn {
 		asn := lookupASN(ctx, r.res, a)
