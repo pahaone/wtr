@@ -212,8 +212,11 @@ func TestFrameASNColumn(t *testing.T) {
 	if strings.Contains(off, "AS12345") {
 		t.Error("ShowASN=false but ASN got into the table")
 	}
-	if !strings.Contains(off, "--aslookup") {
-		t.Error("without ASN the hint must say how to switch it on")
+	if !strings.Contains(off, "a — ASN") {
+		t.Error("the hint about key a must always appear, even when ASN is off")
+	}
+	if strings.Contains(off, "--aslookup") {
+		t.Error("the hint must not mention --aslookup")
 	}
 	for i, l := range strings.Split(strings.TrimRight(on, "\n"), "\n") {
 		if n := len([]rune(l)); n > 120 {

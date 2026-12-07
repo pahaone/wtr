@@ -167,9 +167,6 @@ func Frame(v trace.View, cols, rows int, o Options) string {
 	}
 
 	hint := "Keys: q — exit · n — names · a — ASN · j — jitter"
-	if !o.ShowASN {
-		hint = "Keys: q — exit · n — names · j — jitter (ASN: start with --aslookup)"
-	}
 	fmt.Fprintf(&b, "%s\n", truncate(hint, cols))
 	return b.String()
 }
