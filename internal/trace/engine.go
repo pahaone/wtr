@@ -207,6 +207,10 @@ func (e *Engine) Run(ctx context.Context) error {
 		if e.opt.Cycles > 0 && cycle >= e.opt.Cycles {
 			break
 		}
+		// Interval is a *minimum* pause between cycle starts: a cycle that took longer
+		// than the interval (its slowest probe dominated by Timeout — e.g. a hop that
+		// never answers) starts the next one immediately, so wait collapses to 0.
+		// This is by design, see the -i note in the usage text.
 		wait := e.opt.Interval - time.Since(cycleStart)
 		if wait < 0 {
 			wait = 0

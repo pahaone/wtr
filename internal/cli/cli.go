@@ -410,7 +410,10 @@ Modes:
 Options:
   -4, -6             IPv4 only / IPv6 only
   -c, --cycles N     number of cycles (0 = infinite; infinite by default in the TUI)
-  -i, --interval DUR interval between cycles (default 1s, minimum 100ms)
+  -i, --interval DUR minimum interval between cycles (default 1s, minimum 100ms).
+                     A cycle cannot finish sooner than its slowest probe, so when
+                     some hops stay silent the cycle length is dominated by -t;
+                     lower -t to actually see the interval between cycles.
   -t, --timeout DUR  per-probe reply timeout (default 5s)
   -m, --max-hops N   maximum hops / TTL (default 30)
   -q, --queries N    probes per hop per cycle (1..16)

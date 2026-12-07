@@ -55,7 +55,7 @@ sense — the program switches to the report on its own, exactly like `mtr` does
 |---|---|
 | `-4`, `-6` | IPv4 only / IPv6 only (mutually exclusive) |
 | `-c`, `--cycles N` | number of cycles; `0` = infinite (the default in the TUI), the report defaults to 10 |
-| `-i`, `--interval DUR` | interval between cycles (default `1s`, minimum `100ms`) |
+| `-i`, `--interval DUR` | minimum interval between cycles (default `1s`, minimum `100ms`) — see the note below |
 | `-t`, `--timeout DUR` | per-probe reply timeout (default `5s`, minimum `100ms`) |
 | `-m`, `--max-hops N` | maximum TTL (default 30, range 1..64) |
 | `-q`, `--queries N` | probes per hop per cycle (1..16) |
@@ -69,6 +69,12 @@ sense — the program switches to the report on its own, exactly like `mtr` does
 | `-j`, `--jitter` | `Jit`/`AvgJ`/`MxJ` columns instead of `StDev` |
 | `-w`, `--wide` | wide host column in the report (60 instead of 40) |
 | `--version`, `-h`, `--help` | version, help |
+
+> **Note on `-i` and `-t`.** A cycle waits for every probe it sent, so it cannot
+> finish sooner than the slowest one. When some hops never answer (firewalled
+> routers, a target that blocks ping), a cycle lasts about `-t` and the interval
+> `-i` becomes invisible. To run cycles at the requested pace, lower the timeout,
+> e.g. `wtr -i 500ms -t 1s example.com`.
 
 Keys in the TUI: `q` — quit, `n` — show/hide names, `a` — the `AS` column
 (ASN values are collected only when started with `-a`), `j` — jitter.
