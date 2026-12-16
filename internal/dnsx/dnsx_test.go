@@ -1,8 +1,11 @@
 package dnsx
 
 import (
+	"context"
 	"net/netip"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestASNQueryNames(t *testing.T) {
@@ -86,4 +89,70 @@ func TestSetASNRequeuesSeenAddresses(t *testing.T) {
 	if r.Asn(a1) != "" {
 		t.Errorf("Asn(%s) with ASN off: %q, want \"\"", a1, r.Asn(a1))
 	}
+}
+
+// TestWaitIdempotent guards the shutdown contract: Wait closes the worker queue, and a
+// repeated Wait (flushDNS plus any future caller) must not panic on double close, while
+// Enqueue/SetASN after Wait must be no-ops instead of panicking on a send to a closed
+// channel. No workers are started, so Wait returns immediately after the close.
+func TestWaitIdempotent(t *testing.T) {
+	r := &Resolver{
+		names:  map[netip.Addr]*entry{},
+		asns:   map[netip.Addr]*entry{},
+		queued: map[netip.Addr]bool{},
+		queue:  make(chan netip.Addr, 1),
+	}
+	r.Wait()
+	r.Wait() // the second call used to panic: close of closed channel
+
+	r.Enqueue(netip.MustParseAddr("8.8.8.8")) // used to panic: send on closed channel
+	r.SetASN(true)                            // used to panic on the requeue send
+	if len(r.names) != 0 {
+		t.Errorf("Enqueue after Wait created %d cache entries, want 0 (no-op)", len(r.names))
+	}
+}
+
+// TestConcurrentSetASNWithReaders is the regression test for the asnOn data race: key
+// "a" in the TUI toggles the flag from the UI goroutine while the engine goroutine calls
+// Enqueue/Name and the render loop calls Asn. Workers here resolve against a dead local
+// port (connection refused, no external DNS), so resolveOne reads asnOn at full speed in
+// parallel with the toggling. Run with -race to detect the race itself.
+func TestConcurrentSetASNWithReaders(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := New(ctx, Config{
+		Workers:       2,
+		ASNLookup:     false,
+		LookupTimeout: 50 * time.Millisecond,
+		Server:        "127.0.0.1:9", // discard: nothing listens, lookups fail fast
+	})
+
+	addrs := make([]netip.Addr, 4)
+	for i := range addrs {
+		addrs[i] = netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)})
+	}
+
+	var wg sync.WaitGroup
+	// Producers: the engine's pattern — enqueue, then read for rendering.
+	for p := 0; p < 3; p++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 40; j++ {
+				a := addrs[j%len(addrs)]
+				r.Enqueue(a)
+				_ = r.Name(a)
+				_ = r.Asn(a)
+			}
+		}()
+	}
+	// The UI goroutine: toggling the ASN column with key "a".
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 80; j++ {
+			r.SetASN(j%2 == 0)
+		}
+	}()
+	wg.Wait()
 }

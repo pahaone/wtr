@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,13 +26,20 @@ type Resolver struct {
 	ctx     context.Context
 	res     *net.Resolver
 	workers int
-	asnOn   bool
 	lookupT time.Duration
+
+	// asnOn is written by SetASN (key "a" in the TUI) and read without the lock by
+	// workers (resolveOne) and renderers (Asn) — hence an atomic rather than a plain bool.
+	asnOn atomic.Bool
 
 	mu     sync.Mutex
 	names  map[netip.Addr]*entry
 	asns   map[netip.Addr]*entry
 	queued map[netip.Addr]bool
+	// closed is set by Wait under mu. close(queue) and every send to the queue happen
+	// under the same lock and the sends are non-blocking, so a send can never race with
+	// the close (which would panic) and Enqueue after Wait is simply a no-op.
+	closed bool
 
 	queue chan netip.Addr
 	wg    sync.WaitGroup
@@ -64,13 +72,13 @@ func New(ctx context.Context, cfg Config) *Resolver {
 		ctx:     ctx,
 		res:     res,
 		workers: cfg.Workers,
-		asnOn:   cfg.ASNLookup,
 		lookupT: cfg.LookupTimeout,
 		names:   map[netip.Addr]*entry{},
 		asns:    map[netip.Addr]*entry{},
 		queued:  map[netip.Addr]bool{},
 		queue:   make(chan netip.Addr, 1024),
 	}
+	r.asnOn.Store(cfg.ASNLookup)
 	for i := 0; i < cfg.Workers; i++ {
 		r.wg.Add(1)
 		go r.worker()
@@ -85,28 +93,26 @@ func (r *Resolver) Enqueue(a netip.Addr) {
 	}
 	a = a.WithZone("")
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return // Wait() has been called: no worker will ever pick the address up
+	}
 	if _, ok := r.names[a]; !ok {
 		r.names[a] = &entry{}
 	}
-	if r.asnOn {
+	if r.asnOn.Load() {
 		if _, ok := r.asns[a]; !ok {
 			r.asns[a] = &entry{}
 		}
 	}
-	need := !r.queued[a]
-	if need {
-		r.queued[a] = true
-	}
-	r.mu.Unlock()
-	if !need {
+	if r.queued[a] {
 		return
 	}
+	r.queued[a] = true
 	select {
 	case r.queue <- a:
 	default:
-		r.mu.Lock()
 		delete(r.queued, a) // the queue is jammed — try again later
-		r.mu.Unlock()
 	}
 }
 
@@ -116,29 +122,25 @@ func (r *Resolver) Enqueue(a netip.Addr) {
 // Addresses already in the queue are not duplicated; resolveOne skips the PTR lookup
 // for names that are already resolved, so the re-queue costs only the Cymru query.
 func (r *Resolver) SetASN(on bool) {
+	r.asnOn.Store(on)
 	r.mu.Lock()
-	r.asnOn = on
-	var requeue []netip.Addr
-	if on {
-		for a := range r.names {
-			if _, ok := r.asns[a]; ok {
-				continue
-			}
-			r.asns[a] = &entry{}
-			if !r.queued[a] {
-				r.queued[a] = true
-				requeue = append(requeue, a)
-			}
-		}
+	defer r.mu.Unlock()
+	if !on {
+		return
 	}
-	r.mu.Unlock()
-	for _, a := range requeue {
+	for a := range r.names {
+		if _, ok := r.asns[a]; ok {
+			continue
+		}
+		r.asns[a] = &entry{}
+		if r.queued[a] || r.closed {
+			continue
+		}
 		select {
 		case r.queue <- a:
+			r.queued[a] = true
 		default:
-			r.mu.Lock()
-			delete(r.queued, a) // the queue is jammed — try again later
-			r.mu.Unlock()
+			// the queue is jammed — the next Enqueue of this address will retry
 		}
 	}
 }
@@ -155,7 +157,7 @@ func (r *Resolver) Name(a netip.Addr) string {
 
 // Asn returns a string like "AS12345" or "".
 func (r *Resolver) Asn(a netip.Addr) string {
-	if !r.asnOn {
+	if !r.asnOn.Load() {
 		return ""
 	}
 	r.mu.Lock()
@@ -166,8 +168,17 @@ func (r *Resolver) Asn(a netip.Addr) string {
 	return ""
 }
 
-// Wait finishes processing the queue (after ctx has been cancelled).
-func (r *Resolver) Wait() { close(r.queue); r.wg.Wait() }
+// Wait finishes processing the queue (after ctx has been cancelled). Idempotent: a
+// repeated call must not panic on closing an already-closed channel.
+func (r *Resolver) Wait() {
+	r.mu.Lock()
+	if !r.closed {
+		r.closed = true
+		close(r.queue)
+	}
+	r.mu.Unlock()
+	r.wg.Wait()
+}
 
 func (r *Resolver) worker() {
 	defer r.wg.Done()
@@ -202,7 +213,7 @@ func (r *Resolver) resolveOne(a netip.Addr) {
 		r.mu.Unlock()
 	}
 
-	if r.asnOn {
+	if r.asnOn.Load() {
 		asn := lookupASN(ctx, r.res, a)
 		r.mu.Lock()
 		ae := r.asns[a]
