@@ -115,7 +115,13 @@ func Run(args []string) int {
 			fmt.Fprintf(os.Stderr, "wtr: json: %v\n", err)
 			return 1
 		}
-		fmt.Println(string(data))
+		// Write the bytes straight out: fmt.Println(string(data)) copies the whole
+		// document only to add a newline.
+		data = append(data, '\n')
+		if _, err := os.Stdout.Write(data); err != nil {
+			fmt.Fprintf(os.Stderr, "wtr: json: %v\n", err)
+			return 1
+		}
 		return 0
 	default:
 		<-runDone

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"wtr/internal/probe"
 	"wtr/internal/stats"
@@ -201,18 +202,19 @@ func orNone(s string) string {
 }
 
 // truncate cuts a string by runes, leaving room for "…" (does it account for ANSI? — no,
-// no control sequences are generated here).
+// no control sequences are generated here). The common path (nothing to cut) avoids the
+// []rune allocation: it is called for almost every cell of every TUI frame.
 func truncate(s string, w int) string {
 	if w <= 0 {
 		return ""
 	}
-	r := []rune(s)
-	if len(r) <= w {
+	if utf8.RuneCountInString(s) <= w {
 		return s
 	}
 	if w == 1 {
 		return "…"
 	}
+	r := []rune(s)
 	return string(r[:w-1]) + "…"
 }
 
