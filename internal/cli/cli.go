@@ -25,7 +25,7 @@ import (
 )
 
 // Version is the program version.
-const Version = "1.0.4"
+const Version = "1.0.5"
 
 type mode int
 

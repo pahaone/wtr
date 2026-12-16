@@ -1,11 +1,30 @@
-## wtr v1.0.4 — the "a" key collects ASN on the fly
+## wtr v1.0.5 — correctness and engine performance
 
-Pressing `a` in the interactive mode used to only toggle the display of the `AS` column: ASN values were collected exclusively when the run started with `-a`, so without the flag the column stayed `?` forever. Now `a` starts (or stops) ASN collection on the fly — every already-seen hop is re-queued for the Team Cymru lookup, and names that are already resolved are not looked up a second time.
+This release is mostly plumbing: two concurrency bugs fixed, and the probing loop
+reworked so a cycle costs a third less and allocates ten times less.
 
-- `-a`/`--aslookup` keeps working exactly as before.
-- With `-n` (DNS disabled entirely) the column still shows `?` — there is no resolver to query.
-- Home routers often refuse TXT queries to `origin.asn.cymru.com`; if the column stays empty, use a public resolver: `wtr -S 8.8.8.8 <target>`.
+**Fixed**
 
-Also: `wtr --version` now reports the real program version (`1.0.4`) instead of the stale `0.1.0`.
+- A data race on the ASN flag: pressing `a` in the interactive mode toggled a plain
+  bool that resolver workers and renderers read without the lock (`-race` would
+  catch it). The flag is now atomic.
+- `Wait()` closed the DNS queue unconditionally: a second call (or any `Enqueue`
+  racing with the shutdown) panicked on the closed channel. Closing is now
+  idempotent and queued work after shutdown is a no-op.
+- The exit drain delay was paid twice on every normal quit (~300 ms of dead time,
+  and even on startup errors where no probe had been sent). Now: once per engine,
+  and only if probes actually reached iphlpapi.
+
+**Performance**
+
+- Long-lived worker goroutines replaced the goroutine-per-probe dispatch. Measured
+  on a benchmark cycle of 480 probes (`-m 30 -q 16`): 50.3 ms → 30.4 ms,
+  450 → 45 allocations, 45 KiB → 7 KiB.
+- The reply buffer is sized from `-p` (payload + margin, minimum 512 B) instead of
+  a fixed 64 KiB per ICMP handle: `-z 24` used to cost 1.5 MB for nothing.
+- Micro: allocation-free truncate fast path in the TUI renderer, JSON mode writes
+  raw bytes, the interval timer is reused.
+
+Behaviour of every flag and the JSON schema (`wtr/1`) is unchanged.
 
 **Asset:** `wtr.exe` — windows/amd64, built with Go 1.27.4 (CGO off, `-trimpath -ldflags "-s -w"`).
