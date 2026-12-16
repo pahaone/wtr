@@ -69,6 +69,34 @@ type Config struct {
 	IfIndex uint32
 	// LUID is the interface identifier for Icmp6SendEcho2 (the sin6_scope_id field).
 	LUID uint64
+	// ReplyBuf is the per-probe reply buffer size in bytes (0 = the default of 64 KiB).
+	// The reply never exceeds the record header plus the echoed payload, so the engine
+	// sizes it from the payload (see ReplyBufFor) instead of paying 64 KiB per handle.
+	ReplyBuf int
+}
+
+// Reply-buffer sizing constants.
+const (
+	defaultReplyBuf = 64 * 1024
+	// minReplyBuf: the record itself (40 bytes for v4, 36 for v6) plus a comfortable
+	// margin for the embedded fragment of a TTL-expired reply.
+	minReplyBuf = 512
+	// replyBufMargin covers the reply record, the embedded original IP header and the
+	// null terminator the API reserves inside the buffer.
+	replyBufMargin = 256
+)
+
+// ReplyBufFor returns a reply buffer size sufficient for probes with the given payload:
+// echoed reply data is never larger than the request, and a TTL-expired reply carries at
+// most an embedded fragment of the original header.
+func ReplyBufFor(payload int) int {
+	if payload <= 0 {
+		payload = len(markerMagic) + 10
+	}
+	if size := payload + replyBufMargin; size >= minReplyBuf {
+		return size
+	}
+	return minReplyBuf
 }
 
 // ErrUnsupported is returned on platforms where iphlpapi is unavailable.

@@ -5,6 +5,7 @@ package probe
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"runtime"
@@ -119,7 +120,14 @@ func ulongToIP(v uint32) netip.Addr {
 // Shared utilities
 // ---------------------------------------------------------------------------
 
-const replyBufferSize = 64 * 1024
+// replyBufSize resolves Config.ReplyBuf: unset means the historical 64 KiB default,
+// too small values are clamped so that a reply record always fits.
+func replyBufSize(cfg Config) int {
+	if cfg.ReplyBuf < minReplyBuf {
+		return defaultReplyBuf
+	}
+	return cfg.ReplyBuf
+}
 
 func closeHandle(h uintptr) {
 	if h != 0 && h != ^uintptr(0) {
@@ -129,7 +137,8 @@ func closeHandle(h uintptr) {
 
 // errnoCode extracts the Win32 code from the error returned by LazyProc.Call.
 func errnoCode(err error) uint32 {
-	if en, ok := err.(syscall.Errno); ok {
+	var en syscall.Errno
+	if errors.As(err, &en) {
 		return uint32(en)
 	}
 	return 0
@@ -167,7 +176,7 @@ func newBackendV4(cfg Config) (Backend, error) {
 	if h == 0 || h == ^uintptr(0) {
 		return nil, &APIError{Proc: "IcmpCreateFile", Code: errnoCode(cerr)}
 	}
-	b := &backendV4{handle: h, dst: ipToUlong(cfg.Dst), buf: make([]byte, replyBufferSize)}
+	b := &backendV4{handle: h, dst: ipToUlong(cfg.Dst), buf: make([]byte, replyBufSize(cfg))}
 	if cfg.Src.IsValid() && cfg.Src.Is4() {
 		si := &sockaddrIn{Family: syscall.AF_INET}
 		copy(si.Addr[:], cfg.Src.AsSlice())
@@ -278,7 +287,7 @@ func newBackendV6(cfg Config) (Backend, error) {
 	if h == 0 || h == ^uintptr(0) {
 		return nil, &APIError{Proc: "Icmp6CreateFile", Code: errnoCode(cerr)}
 	}
-	b := &backendV6{handle: h, buf: make([]byte, replyBufferSize)}
+	b := &backendV6{handle: h, buf: make([]byte, replyBufSize(cfg))}
 	b.src.Family = syscall.AF_INET6
 	b.dst.Family = syscall.AF_INET6
 	copy(b.dst.Addr[:], cfg.Dst.AsSlice())

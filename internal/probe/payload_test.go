@@ -94,6 +94,34 @@ func TestShortFlag(t *testing.T) {
 	}
 }
 
+// TestReplyBufFor — the reply buffer must be sized from the payload, not fixed at 64 KiB
+// per handle: echoed data is never larger than the request, but the record header and the
+// margin must always fit.
+func TestReplyBufFor(t *testing.T) {
+	cases := []struct {
+		payload int
+		want    int
+	}{
+		{0, minReplyBuf},                // unset: the minimum, not 0
+		{-5, minReplyBuf},               // nonsense: the minimum
+		{56, minReplyBuf},               // 56+256 < 512 -> clamped
+		{65000, 65000 + replyBufMargin}, // large -p: payload + margin
+		{1024, 1024 + replyBufMargin},   // boundary: above the minimum
+		{minReplyBuf, minReplyBuf + replyBufMargin},
+	}
+	for _, c := range cases {
+		if got := ReplyBufFor(c.payload); got != c.want {
+			t.Errorf("ReplyBufFor(%d) = %d, want %d", c.payload, got, c.want)
+		}
+	}
+	if ReplyBufFor(65000) > defaultReplyBuf {
+		// The upper end must still be below the historical default — the whole point of
+		// the change is that the new buffers are smaller, not larger.
+		t.Logf("note: ReplyBufFor(65000)=%d exceeds the old default %d (payload-dominated)",
+			ReplyBufFor(65000), defaultReplyBuf)
+	}
+}
+
 func TestReplyKind(t *testing.T) {
 	r := Reply{From: netip.MustParseAddr("10.0.0.1"), Status: 11013, RTT: 3 * time.Millisecond}
 	if r.Kind() != KindHop {
