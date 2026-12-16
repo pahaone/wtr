@@ -65,6 +65,14 @@ type Engine struct {
 
 	workers []*worker
 	seq     atomic.Uint64
+	// probing is set on the first dispatched probe of any cycle: Close() only owes the
+	// drain delay when something was actually sent to iphlpapi (an error path in New()
+	// closes handles with no probes ever having gone out).
+	probing atomic.Bool
+
+	// jobs/pending drive the persistent workers started by Run.
+	jobs    chan job
+	pending sync.WaitGroup
 
 	// closeOnce guards against double-closing the ICMP handles: New() closes on a
 	// setup error and cli.Run defers Close() again, and Run() defers Close() too.
@@ -89,6 +97,16 @@ type Engine struct {
 type worker struct {
 	be      probe.Backend
 	payload []byte
+}
+
+// job is one probe for a persistent worker. Dispatching jobs to long-lived worker
+// goroutines (instead of spawning one goroutine per probe) keeps a busy cycle at zero
+// per-probe allocations; the buffered jobs channel reproduces the old worker-pool
+// backpressure: the dispatcher waits when every handle is busy.
+type job struct {
+	cycle uint32
+	ttl   int
+	seq   uint32
 }
 
 type hopState struct {
@@ -147,11 +165,12 @@ func New(ctx context.Context, opt Options, res Resolver) (*Engine, error) {
 	e := &Engine{opt: opt, dst: dst, route: route, res: res}
 	for i := 0; i < nw; i++ {
 		be, err := newBackend(probe.Config{
-			Family:  opt.Family,
-			Dst:     dst,
-			Src:     opt.Src,
-			IfIndex: route.IfIndex,
-			LUID:    route.LUID,
+			Family:   opt.Family,
+			Dst:      dst,
+			Src:      opt.Src,
+			IfIndex:  route.IfIndex,
+			LUID:     route.LUID,
+			ReplyBuf: probe.ReplyBufFor(opt.PayloadSize),
 		})
 		if err != nil {
 			e.Close()
@@ -168,13 +187,17 @@ func (e *Engine) Target() netip.Addr { return e.dst }
 // Route is the interface the traceroute goes through.
 func (e *Engine) Route() probe.RouteInfo { return e.route }
 
-// Close closes all ICMP handles. It first waits closeDrainDelay so iphlpapi can
+// Close closes all ICMP handles. The first call waits closeDrainDelay so iphlpapi can
 // finish delivering the late replies tied to probes that were still in flight when
 // ctx was cancelled — closing a handle mid-delivery crashes inside IcmpCloseHandle
-// (see closeDrainDelay). Safe to call more than once.
+// (see closeDrainDelay). The delay is paid only once (closeOnce) and only if probes
+// were actually dispatched: Run defers Close and the caller defers it again, so without
+// these two conditions every normal exit slept through closeDrainDelay twice.
 func (e *Engine) Close() error {
-	time.Sleep(closeDrainDelay)
 	e.closeOnce.Do(func() {
+		if e.probing.Load() {
+			time.Sleep(closeDrainDelay)
+		}
 		for _, w := range e.workers {
 			if w.be != nil {
 				w.be.Close()
@@ -188,6 +211,19 @@ func (e *Engine) Close() error {
 // Run spins the probing cycles until --cycles is exhausted or ctx is cancelled.
 func (e *Engine) Run(ctx context.Context) error {
 	defer e.Close()
+	// stopWorkers runs before Close (LIFO): every in-flight Probe call has returned by
+	// the time the handles are released.
+	stopWorkers := e.startWorkers(ctx)
+	defer stopWorkers()
+
+	// One reused timer instead of time.After per cycle: no stopped-timer churn in the
+	// long interactive loop.
+	var pause *time.Timer
+	defer func() {
+		if pause != nil {
+			pause.Stop()
+		}
+	}()
 
 	e.mu.Lock()
 	e.started = time.Now()
@@ -212,14 +248,25 @@ func (e *Engine) Run(ctx context.Context) error {
 		// never answers) starts the next one immediately, so wait collapses to 0.
 		// This is by design, see the -i note in the usage text.
 		wait := e.opt.Interval - time.Since(cycleStart)
-		if wait < 0 {
-			wait = 0
+		select {
+		case <-ctx.Done():
+			e.markFinished()
+			return nil
+		default:
+		}
+		if wait <= 0 {
+			continue
+		}
+		if pause == nil {
+			pause = time.NewTimer(wait)
+		} else {
+			pause.Reset(wait)
 		}
 		select {
 		case <-ctx.Done():
 			e.markFinished()
 			return nil
-		case <-time.After(wait):
+		case <-pause.C:
 		}
 	}
 	e.markFinished()
@@ -230,6 +277,38 @@ func (e *Engine) markFinished() {
 	e.mu.Lock()
 	e.finished = time.Now()
 	e.mu.Unlock()
+}
+
+// startWorkers launches one goroutine per ICMP handle. They live for the whole Run and
+// pick jobs off e.jobs; the returned stop function closes the queue and joins them.
+// Must be called before any cycle dispatches (and only once per Run).
+func (e *Engine) startWorkers(ctx context.Context) func() {
+	e.jobs = make(chan job, len(e.workers))
+	var alive sync.WaitGroup
+	for _, w := range e.workers {
+		alive.Add(1)
+		go func(w *worker) {
+			defer alive.Done()
+			for j := range e.jobs {
+				payload := probe.MakePayload(w.payload[:cap(w.payload)], e.opt.PayloadSize, j.cycle, j.ttl, j.seq)
+				r, err := w.be.Probe(ctx, j.ttl, payload, e.opt.Timeout)
+				switch {
+				case err != nil: // a call error — simply not accounted for
+				case r.Stale:
+					e.mu.Lock()
+					e.stale++
+					e.mu.Unlock()
+				default:
+					e.record(j.ttl, r)
+				}
+				e.pending.Done()
+			}
+		}(w)
+	}
+	return func() {
+		close(e.jobs)
+		alive.Wait()
+	}
 }
 
 // runCycle sends QueriesPerHop probes for every TTL from 1 up to the current maximum.
@@ -243,17 +322,6 @@ func (e *Engine) runCycle(ctx context.Context, cycle uint32) error {
 	e.ensureHopsLocked(maxTTL)
 	e.mu.Unlock()
 
-	pool := make(chan *worker, len(e.workers))
-	for _, w := range e.workers {
-		pool <- w
-	}
-
-	var wg sync.WaitGroup
-	finalize := func() {
-		e.mu.Lock()
-		e.finishCycleLocked()
-		e.mu.Unlock()
-	}
 	var gapCh <-chan time.Time
 	var timer *time.Timer
 	if e.opt.Gap > 0 {
@@ -264,31 +332,15 @@ func (e *Engine) runCycle(ctx context.Context, cycle uint32) error {
 dispatch:
 	for ttl := 1; ttl <= maxTTL; ttl++ {
 		for q := 0; q < e.opt.QueriesPerHop; q++ {
-			var w *worker
+			j := job{cycle: cycle, ttl: ttl, seq: uint32(e.seq.Add(1))}
+			e.probing.Store(true)
+			e.pending.Add(1)
 			select {
-			case w = <-pool:
+			case e.jobs <- j:
 			case <-ctx.Done():
-				wg.Wait()
-				finalize()
-				return ctx.Err()
+				e.pending.Done() // the job was never handed over
+				break dispatch
 			}
-			seq := uint32(e.seq.Add(1))
-			wg.Add(1)
-			go func(w *worker, ttl int, seq uint32) {
-				defer wg.Done()
-				payload := probe.MakePayload(w.payload[:cap(w.payload)], e.opt.PayloadSize, cycle, ttl, seq)
-				r, err := w.be.Probe(ctx, ttl, payload, e.opt.Timeout)
-				switch {
-				case err != nil: // a call error — simply not accounted for
-				case r.Stale:
-					e.mu.Lock()
-					e.stale++
-					e.mu.Unlock()
-				default:
-					e.record(ttl, r)
-				}
-				pool <- w
-			}(w, ttl, seq)
 
 			if gapCh == nil {
 				continue
@@ -301,8 +353,10 @@ dispatch:
 			}
 		}
 	}
-	wg.Wait()
-	finalize()
+	e.pending.Wait()
+	e.mu.Lock()
+	e.finishCycleLocked()
+	e.mu.Unlock()
 	return ctx.Err()
 }
 

@@ -166,6 +166,43 @@ func (b countingBackend) Probe(_ context.Context, ttl int, _ []byte, _ time.Dura
 
 func (countingBackend) Close() error { return nil }
 
+// benchBackend answers instantly (gateway at TTL 1, target at TTL 2) — it isolates the
+// engine's own overhead (dispatch loop, goroutine-per-probe, aggregation) from any I/O.
+type benchBackend struct{}
+
+func (benchBackend) Probe(_ context.Context, ttl int, _ []byte, _ time.Duration) (probe.Reply, error) {
+	if ttl == 1 {
+		return probe.Reply{From: netip.MustParseAddr("10.0.0.1"), Status: statusTTLExpired, RTT: time.Millisecond}, nil
+	}
+	return probe.Reply{From: netip.MustParseAddr("192.0.2.1"), Status: statusSuccess, RTT: 2 * time.Millisecond}, nil
+}
+
+func (benchBackend) Close() error { return nil }
+
+// BenchmarkRunCycles measures the per-cycle engine cost at a worst-case realistic shape
+// (max TTLs and queries). Step 5 of the optimisation plan (worker pool instead of a
+// goroutine per probe) is only worth doing if these numbers matter next to the ~1 s
+// between cycles; run with -benchmem to see allocations.
+func BenchmarkRunCycles(b *testing.B) {
+	oldNew, oldRoute := newBackend, routeTo
+	b.Cleanup(func() { newBackend, routeTo = oldNew, oldRoute })
+	newBackend = func(probe.Config) (probe.Backend, error) { return benchBackend{}, nil }
+	routeTo = func(netip.Addr) (probe.RouteInfo, error) { return probe.RouteInfo{IfIndex: 17}, nil }
+
+	e, err := New(context.Background(), Options{
+		Target: "192.0.2.1", MaxHops: 30, Cycles: b.N, QueriesPerHop: 16,
+		Interval: time.Nanosecond, Timeout: time.Second, PayloadSize: 56, Workers: 24,
+	}, nil)
+	if err != nil {
+		b.Fatalf("New: %v", err)
+	}
+	b.ResetTimer()
+	if err := e.Run(context.Background()); err != nil {
+		b.Fatalf("Run: %v", err)
+	}
+	b.StopTimer()
+}
+
 // blockingBackend never answers on its own: every Probe hangs until the context is
 // cancelled. It models a real network where probes are in flight at the moment the user
 // presses "q" — the engine must react to ctx cancellation, not wait for the replies.
@@ -248,6 +285,84 @@ func TestSnapshotDropsNeverProbedTrailingHops(t *testing.T) {
 	}
 	if v.Reached {
 		t.Error("the target has not answered — Reached must be false")
+	}
+}
+
+// closeCountBackend counts handle closings: together with wall-clock timings the tests
+// below verify that the drain delay and the handle release happen exactly once even
+// though Close is deferred twice (Run's defer plus the caller's defer).
+type closeCountBackend struct{ closes *atomic.Int32 }
+
+func (closeCountBackend) Probe(_ context.Context, ttl int, _ []byte, _ time.Duration) (probe.Reply, error) {
+	if ttl >= 1 {
+		return probe.Reply{From: netip.MustParseAddr("10.0.0.1"), Status: statusTTLExpired, RTT: time.Millisecond}, nil
+	}
+	return probe.Reply{Status: statusTimeout}, nil
+}
+
+func (b closeCountBackend) Close() error { b.closes.Add(1); return nil }
+
+func TestCloseIdempotentDrainOnce(t *testing.T) {
+	fakeStaleOnce.Store(true) // unrelated to this scenario
+
+	oldNew, oldRoute := newBackend, routeTo
+	t.Cleanup(func() { newBackend, routeTo = oldNew, oldRoute })
+	var closes atomic.Int32
+	newBackend = func(probe.Config) (probe.Backend, error) { return closeCountBackend{&closes}, nil }
+	routeTo = func(netip.Addr) (probe.RouteInfo, error) { return probe.RouteInfo{IfIndex: 17}, nil }
+
+	e, err := New(context.Background(), Options{
+		Target: "192.0.2.1", MaxHops: 2, Cycles: 1, QueriesPerHop: 1,
+		Interval: time.Millisecond, Timeout: 20 * time.Millisecond, PayloadSize: 56, Workers: 2,
+	}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	t0 := time.Now()
+	if err := e.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// Run's deferred Close must have paid the drain delay (probes were dispatched).
+	if d := time.Since(t0); d < closeDrainDelay {
+		t.Errorf("Run returned in %v, want at least the %v drain delay after real probing", d, closeDrainDelay)
+	}
+
+	t1 := time.Now()
+	e.Close() // the caller's second defer: must be an instant no-op
+	if d := time.Since(t1); d >= closeDrainDelay {
+		t.Errorf("second Close slept %v, want < %v (the drain is paid at most once)", d, closeDrainDelay)
+	}
+	if got := closes.Load(); got != 2 {
+		t.Errorf("handles closed %d times, want 2 (once per worker, despite two Close calls)", got)
+	}
+}
+
+// TestCloseWithoutProbingIsImmediate — the New() error path closes engines that never
+// sent a single probe; waiting closeDrainDelay there just slows the program down for
+// nothing (there are no iphlpapi replies in flight to drain).
+func TestCloseWithoutProbingIsImmediate(t *testing.T) {
+	oldNew, oldRoute := newBackend, routeTo
+	t.Cleanup(func() { newBackend, routeTo = oldNew, oldRoute })
+	var closes atomic.Int32
+	newBackend = func(probe.Config) (probe.Backend, error) { return closeCountBackend{&closes}, nil }
+	routeTo = func(netip.Addr) (probe.RouteInfo, error) { return probe.RouteInfo{IfIndex: 17}, nil }
+
+	e, err := New(context.Background(), Options{
+		Target: "192.0.2.1", MaxHops: 2, Cycles: 1, QueriesPerHop: 1,
+		Interval: time.Millisecond, Timeout: 20 * time.Millisecond, PayloadSize: 56, Workers: 1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	t0 := time.Now()
+	e.Close()
+	if d := time.Since(t0); d >= closeDrainDelay {
+		t.Errorf("Close before any probe slept %v, want < %v", d, closeDrainDelay)
+	}
+	if got := closes.Load(); got != 1 {
+		t.Errorf("handles closed %d times, want 1", got)
 	}
 }
 
