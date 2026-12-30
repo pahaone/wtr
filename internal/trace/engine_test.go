@@ -48,6 +48,42 @@ func (fakeBackend) Probe(_ context.Context, ttl int, payload []byte, _ time.Dura
 
 func (fakeBackend) Close() error { return nil }
 
+func TestNewRejectsInvalidBindAndInterface(t *testing.T) {
+	ctx := context.Background()
+
+	bindCases := []Options{
+		{Target: "192.0.2.1", Family: probe.Family4, Src: netip.MustParseAddr("2001:db8::1")},
+		{Target: "::1", Family: probe.Family6, Src: netip.MustParseAddr("192.0.2.1")},
+		// The family is inferred from the resolved target when -4/-6 is not given.
+		{Target: "192.0.2.1", Src: netip.MustParseAddr("2001:db8::1")},
+	}
+	for _, opt := range bindCases {
+		if _, err := New(ctx, opt, nil); err == nil {
+			t.Errorf("New(%+v): a bind from the wrong family must be rejected", opt)
+		}
+	}
+	if _, err := New(ctx, Options{
+		Target: "192.0.2.1", Family: probe.Family4, IfIndex: 17,
+	}, nil); err == nil {
+		t.Error("New: -I/--interface must be rejected for IPv4")
+	}
+
+	oldNew, oldRoute := newBackend, routeTo
+	t.Cleanup(func() { newBackend, routeTo = oldNew, oldRoute })
+	routeTo = func(netip.Addr) (probe.RouteInfo, error) {
+		return probe.RouteInfo{IfIndex: 17, LUID: 0x42}, nil
+	}
+	newBackend = func(probe.Config) (probe.Backend, error) {
+		t.Fatal("the backend must not be created when the interface is unknown")
+		return nil, nil
+	}
+	if _, err := New(ctx, Options{
+		Target: "::1", Family: probe.Family6, IfIndex: 4294967295,
+	}, nil); err == nil {
+		t.Error("New: an unknown explicit IPv6 interface index must be rejected")
+	}
+}
+
 func TestEngineCycleAndStats(t *testing.T) {
 	fakeStaleOnce.Store(false)
 

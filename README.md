@@ -20,7 +20,7 @@ Keys: q — exit · n — names · a — ASN · j — jitter
 
 ## Build
 
-Go 1.21+ and Windows 10/11 are required (the only dependency is `golang.org/x/sys`).
+Go 1.24+ and Windows 10/11 are required (the only dependency is `golang.org/x/sys`).
 
 ```powershell
 go build -o wtr.exe .\cmd\wtr
@@ -47,7 +47,9 @@ go test .\cmd\... .\internal\...   # unit tests, no network access needed
 | JSON | `--json` | a `wtr/1` document after all cycles |
 
 When standard output is not a console (a redirect, `| tee`), the interactive mode makes no
-sense — the program switches to the report on its own, exactly like `mtr` does.
+sense — the program switches to the report on its own, exactly like `mtr` does. The report
+header records the target (original input and resolved address), the interface and the
+number of completed cycles.
 
 ## Flags
 
@@ -61,9 +63,9 @@ sense — the program switches to the report on its own, exactly like `mtr` does
 | `-q`, `--queries N` | probes per hop per cycle (1..16) |
 | `-p`, `--psize N` | payload size (14..65000 bytes) |
 | `-z N` | parallel ICMP handles (default `max-hops*queries`, no more than 24; ceiling 64) |
-| `-B`, `--bind ADDR` | source address of the probes |
-| `-I`, `--interface X` | interface: an index (`17`) or a name (`Ethernet`, `Wi-Fi`) |
-| `-n`, `--no-dns` | do not resolve reverse names (DNS is not started at all) |
+| `-B`, `--bind ADDR` | source address of the probes (must match the target address family) |
+| `-I`, `--interface X` | IPv6 interface: an index (`17`) or a name (`Ethernet`, `Wi-Fi`); IPv4 always follows the OS route, use `-B` instead |
+| `-n`, `--no-dns` | do not resolve reverse names (with `-a`, ASN lookup still works; DNS is not started at all when `-a` is also off) |
 | `-a`, `--aslookup` | request the ASN via Team Cymru (TXT queries) |
 | `-S`, `--dns-server H` | DNS server for names and ASN; port `53` is appended when omitted |
 | `-j`, `--jitter` | `Jit`/`AvgJ`/`MxJ` columns instead of `StDev` |
@@ -77,8 +79,9 @@ sense — the program switches to the report on its own, exactly like `mtr` does
 > e.g. `wtr -i 500ms -t 1s example.com`.
 
 Keys in the TUI: `q` — quit, `n` — show/hide names, `a` — the `AS` column
-(toggling it on starts collecting ASN values on the fly; with `-n` there is no
-DNS at all, so the column stays `?`), `j` — jitter.
+(toggling it on starts collecting ASN values on the fly; with `-n` reverse names are
+off, but ASN collection still works when the resolver is enabled with `-a`; with `-n`
+alone no DNS is started, so the column stays `?`), `j` — jitter.
 
 Exit codes: `0` — success (including `--help`/`--version`), `1` — execution error
 (no route, handle could not be opened), `2` — an error in the arguments.
@@ -116,7 +119,9 @@ The other decisions that affect accuracy:
 * **A separate ICMP handle per worker**: `IcmpSendEcho2` calls are blocking, so parallelism
   is achieved by a set of handles rather than by goroutines on top of a single one.
 * **Asynchronous DNS**: the engine only enqueues addresses and reads the cache, so
-  resolving does not slow the probing cycle down. Before printing the result the queue is
+  resolving does not slow the probing cycle down. Completed lookups — including negative
+  answers — are cached per address and not repeated every cycle; transient failures are
+  retried later. `-n` skips PTR queries only. Before printing the result the queue is
   awaited (for no longer than 4 s) — otherwise the report comes out with bare addresses.
 * **Route length** = the smallest TTL from which the target answered in the current cycle.
   The maximum cannot be used: the target also answers at inflated TTLs, so tracerouting the
@@ -139,7 +144,8 @@ The other decisions that affect accuracy:
   hops will show `?`.
 * **IPv6 is bound to an interface** (the LUID from iphlpapi is needed). If the host has no
   IPv6, `GetBestInterfaceEx` returns `ERROR_NETWORK_UNREACHABLE` and the program honestly
-  reports that no route was found.
+  reports that no route was found. `-I/--interface` selects an interface for IPv6 only;
+  for IPv4 use `-B/--bind` with a source address.
 * RTT is the blocking time of the iphlpapi call; it includes goroutine scheduling. For a
   LAN it is a fraction of a millisecond, but the values are slightly higher than `tracert`'s.
 * Not implemented: `--split`/`--csv`, `--grpc`, interface enumeration (`--list`).
@@ -195,6 +201,8 @@ internal/console     console VT mode, window size, key reading
 
 ```powershell
 go test .\cmd\... .\internal\...
+# opt-in live loopback test through the real iphlpapi backend:
+$env:WTR_LIVE_TESTS = '1'; go test .\internal\trace -run TestLoopbackLive -v
 ```
 
 What is checked without the network: the iphlpapi layouts and byte order, the status codes

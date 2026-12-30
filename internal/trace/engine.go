@@ -145,14 +145,26 @@ func New(ctx context.Context, opt Options, res Resolver) (*Engine, error) {
 		return nil, err
 	}
 	opt.Family = familyOf(dst)
+	opt.Src = opt.Src.Unmap()
+	if opt.Src.IsValid() && familyOf(opt.Src) != opt.Family {
+		return nil, fmt.Errorf("--bind %s is %s, but target %s is %s",
+			opt.Src, familyOf(opt.Src), dst, opt.Family)
+	}
+	if opt.IfIndex != 0 && opt.Family == probe.Family4 {
+		return nil, fmt.Errorf("-I/--interface is not supported for IPv4 target %s; use -B/--bind to select a source address", dst)
+	}
 
 	route, err := routeTo(dst)
 	if err != nil {
 		return nil, fmt.Errorf("failed to determine the interface to %s: %w", dst, err)
 	}
 	if opt.IfIndex != 0 && opt.IfIndex != route.IfIndex {
+		luid, err := probe.InterfaceLUID(opt.IfIndex)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get the LUID of interface %d: %w", opt.IfIndex, err)
+		}
 		route.IfIndex = opt.IfIndex
-		route.LUID, _ = probe.InterfaceLUID(opt.IfIndex)
+		route.LUID = luid
 	}
 	if opt.Family == probe.Family6 && route.LUID == 0 {
 		return nil, fmt.Errorf("failed to get the LUID of interface %d for IPv6", route.IfIndex)
@@ -459,7 +471,10 @@ type HopView struct {
 
 // View is a traceroute state snapshot for rendering/output.
 type View struct {
-	Target       netip.Addr    `json:"target"`
+	Target netip.Addr `json:"target"`
+	// TargetInput is the original target string entered by the user ("dns.google" or
+	// "8.8.8.8"), kept separately from TargetName, which is the reverse-DNS name.
+	TargetInput  string        `json:"target_input,omitempty"`
 	TargetName   string        `json:"target_name,omitempty"`
 	Family       probe.Family  `json:"family"`
 	Iface        string        `json:"iface,omitempty"`
@@ -479,6 +494,7 @@ func (e *Engine) Snapshot() View {
 
 	v := View{
 		Target:       e.dst,
+		TargetInput:  e.opt.Target,
 		Family:       e.opt.Family,
 		Iface:        e.route.FriendlyName,
 		IfIndex:      e.route.IfIndex,

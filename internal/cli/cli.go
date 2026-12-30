@@ -25,7 +25,7 @@ import (
 )
 
 // Version is the program version.
-const Version = "1.0.5"
+const Version = "1.1.0"
 
 type mode int
 
@@ -81,6 +81,7 @@ func Run(args []string) int {
 	if ropts.ShowNames || ropts.ShowASN {
 		dns = dnsx.New(resCtx, dnsx.Config{
 			Workers:       4,
+			LookupNames:   ropts.ShowNames,
 			ASNLookup:     ropts.ShowASN,
 			LookupTimeout: 3 * time.Second,
 			Server:        opts.DNSServer,
@@ -130,9 +131,17 @@ func Run(args []string) int {
 	default:
 		<-runDone
 		flushDNS(dns)
-		fmt.Print(render.Report(eng.Snapshot(), ropts))
+		if err := writeReport(os.Stdout, eng.Snapshot(), ropts); err != nil {
+			fmt.Fprintf(os.Stderr, "wtr: report: %v\n", err)
+			return 1
+		}
 		return 0
 	}
+}
+
+func writeReport(w io.Writer, v trace.View, o render.Options) error {
+	_, err := io.WriteString(w, render.Report(v, o))
+	return err
 }
 
 // normalizeDNSServer turns the --dns-server value into host:port form: the standard
@@ -267,6 +276,15 @@ func interactive(ctx context.Context, stopRun context.CancelFunc, eng *trace.Eng
 	}
 }
 
+// addrFamily classifies an address the same way trace does: IPv4-mapped IPv6 addresses
+// count as IPv4.
+func addrFamily(a netip.Addr) probe.Family {
+	if a.Unmap().Is4() {
+		return probe.Family4
+	}
+	return probe.Family6
+}
+
 func parseArgs(args []string) (trace.Options, render.Options, mode, string, error) {
 	var (
 		fam4, fam6      bool
@@ -367,7 +385,7 @@ func parseArgs(args []string) (trace.Options, render.Options, mode, string, erro
 		if err != nil {
 			return opt, render.Options{}, 0, "", fmt.Errorf("invalid --bind %q: %w", src, err)
 		}
-		opt.Src = a
+		opt.Src = a.Unmap()
 	}
 	if iface != "" {
 		idx, err := probe.InterfaceByFlag(iface)
@@ -389,6 +407,23 @@ func parseArgs(args []string) (trace.Options, render.Options, mode, string, erro
 	}
 
 	ro := render.Options{ShowNames: !noDNS, ShowASN: asLookup, Jitter: jitter, Wide: wide}
+
+	// Validate the options whose meaning depends on the address family. For a hostname
+	// without -4/-6 the family is only known after resolution, so trace.New repeats
+	// these checks there.
+	targetFamily := opt.Family
+	if targetFamily == 0 {
+		if ip, err := netip.ParseAddr(target); err == nil {
+			targetFamily = addrFamily(ip)
+		}
+	}
+	if opt.Src.IsValid() && targetFamily != 0 && addrFamily(opt.Src) != targetFamily {
+		return opt, ro, m, target, fmt.Errorf("--bind %s is %s, but target %s is %s",
+			opt.Src, addrFamily(opt.Src), target, targetFamily)
+	}
+	if opt.IfIndex != 0 && targetFamily == probe.Family4 {
+		return opt, ro, m, target, errors.New("-I/--interface is not supported for IPv4; use -B/--bind to select a source address")
+	}
 
 	// Range validation.
 	if opt.MaxHops < 1 || opt.MaxHops > 64 {
@@ -452,8 +487,9 @@ Options:
   -q, --queries N    probes per hop per cycle (1..16)
   -p, --psize N      payload size in bytes (14..65000)
   -z N               parallel ICMP handles (default = max-hops*queries, up to 24)
-  -B, --bind ADDR    source address of the probes
-  -I, --interface X  interface: index or name ("Ethernet", "Wi-Fi")
+  -B, --bind ADDR    source address of the probes (must match the target family)
+  -I, --interface X  IPv6 interface: index or name ("Ethernet", "Wi-Fi");
+                     IPv4 always follows the OS route (use -B)
   -n, --no-dns       do not resolve reverse names
   -a, --aslookup     request the ASN via Team Cymru (DNS)
   -S, --dns-server H DNS server for reverse names (host:port)

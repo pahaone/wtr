@@ -7,6 +7,7 @@ package dnsx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -18,15 +19,28 @@ import (
 
 type entry struct {
 	value string
-	done  bool
+	// done means the lookup produced a final answer, including a negative one
+	// (NXDOMAIN, an empty TXT answer or an empty PTR answer). Transient failures
+	// (timeouts, refused queries) leave done=false so a later Enqueue retries them.
+	done bool
+}
+
+func entryDone(e *entry) bool { return e != nil && e.done }
+
+// dnsQuerier is the subset of net.Resolver used by the workers. It is an interface so
+// the caching and retry logic can be tested without touching the network.
+type dnsQuerier interface {
+	LookupAddr(ctx context.Context, addr string) ([]string, error)
+	LookupTXT(ctx context.Context, name string) ([]string, error)
 }
 
 // Resolver caches names and ASNs. Implements trace.Resolver.
 type Resolver struct {
-	ctx     context.Context
-	res     *net.Resolver
-	workers int
-	lookupT time.Duration
+	ctx         context.Context
+	res         dnsQuerier
+	workers     int
+	lookupT     time.Duration
+	lookupNames bool
 
 	// asnOn is written by SetASN (key "a" in the TUI) and read without the lock by
 	// workers (resolveOne) and renderers (Asn) — hence an atomic rather than a plain bool.
@@ -35,6 +49,7 @@ type Resolver struct {
 	mu     sync.Mutex
 	names  map[netip.Addr]*entry
 	asns   map[netip.Addr]*entry
+	seen   map[netip.Addr]struct{} // every address ever passed to Enqueue, for SetASN
 	queued map[netip.Addr]bool
 	// closed is set by Wait under mu. close(queue) and every send to the queue happen
 	// under the same lock and the sends are non-blocking, so a send can never race with
@@ -49,34 +64,45 @@ type Resolver struct {
 type Config struct {
 	Workers       int
 	ASNLookup     bool
+	LookupNames   bool // resolve PTR records; false means no reverse DNS at all
 	LookupTimeout time.Duration
 	Server        string // optional DNS server, e.g. "8.8.8.8:53"
 }
 
 // New creates the resolver and starts the workers (they stop when ctx is cancelled).
 func New(ctx context.Context, cfg Config) *Resolver {
+	if cfg.LookupTimeout <= 0 {
+		cfg.LookupTimeout = 3 * time.Second
+	}
+	var q dnsQuerier = net.DefaultResolver
+	if cfg.Server != "" {
+		d := &net.Dialer{Timeout: cfg.LookupTimeout}
+		q = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			return d.DialContext(ctx, network, cfg.Server)
+		}}
+	}
+	return newResolver(ctx, cfg, q)
+}
+
+// newResolver builds a Resolver around an arbitrary querier and starts its workers.
+func newResolver(ctx context.Context, cfg Config, q dnsQuerier) *Resolver {
 	if cfg.Workers <= 0 {
 		cfg.Workers = 4
 	}
 	if cfg.LookupTimeout <= 0 {
 		cfg.LookupTimeout = 3 * time.Second
 	}
-	res := net.DefaultResolver
-	if cfg.Server != "" {
-		d := &net.Dialer{Timeout: cfg.LookupTimeout}
-		res = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return d.DialContext(ctx, network, cfg.Server)
-		}}
-	}
 	r := &Resolver{
-		ctx:     ctx,
-		res:     res,
-		workers: cfg.Workers,
-		lookupT: cfg.LookupTimeout,
-		names:   map[netip.Addr]*entry{},
-		asns:    map[netip.Addr]*entry{},
-		queued:  map[netip.Addr]bool{},
-		queue:   make(chan netip.Addr, 1024),
+		ctx:         ctx,
+		res:         q,
+		workers:     cfg.Workers,
+		lookupT:     cfg.LookupTimeout,
+		lookupNames: cfg.LookupNames,
+		names:       map[netip.Addr]*entry{},
+		asns:        map[netip.Addr]*entry{},
+		seen:        map[netip.Addr]struct{}{},
+		queued:      map[netip.Addr]bool{},
+		queue:       make(chan netip.Addr, 1024),
 	}
 	r.asnOn.Store(cfg.ASNLookup)
 	for i := 0; i < cfg.Workers; i++ {
@@ -87,6 +113,7 @@ func New(ctx context.Context, cfg Config) *Resolver {
 }
 
 // Enqueue puts an address in the resolution queue (never blocks; on overflow it is dropped).
+// Addresses whose lookups are already final are not queued again.
 func (r *Resolver) Enqueue(a netip.Addr) {
 	if !a.IsValid() {
 		return
@@ -97,10 +124,19 @@ func (r *Resolver) Enqueue(a netip.Addr) {
 	if r.closed {
 		return // Wait() has been called: no worker will ever pick the address up
 	}
-	if _, ok := r.names[a]; !ok {
-		r.names[a] = &entry{}
+	r.seen[a] = struct{}{}
+
+	needName := r.lookupNames && !entryDone(r.names[a])
+	needASN := r.asnOn.Load() && !entryDone(r.asns[a])
+	if !needName && !needASN {
+		return
 	}
-	if r.asnOn.Load() {
+	if needName {
+		if _, ok := r.names[a]; !ok {
+			r.names[a] = &entry{}
+		}
+	}
+	if needASN {
 		if _, ok := r.asns[a]; !ok {
 			r.asns[a] = &entry{}
 		}
@@ -117,23 +153,28 @@ func (r *Resolver) Enqueue(a netip.Addr) {
 }
 
 // SetASN switches ASN collection on or off at runtime (the "a" key in the TUI).
-// Turning it on queues every already-seen address that has no ASN entry yet, so the
+// Turning it on queues every already-seen address that has no final ASN entry yet, so the
 // AS column starts filling immediately instead of only for hops that appear later.
-// Addresses already in the queue are not duplicated; resolveOne skips the PTR lookup
-// for names that are already resolved, so the re-queue costs only the Cymru query.
+// Addresses already in the queue are not duplicated; resolveOne skips lookups that are
+// already done.
 func (r *Resolver) SetASN(on bool) {
 	r.asnOn.Store(on)
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if !on {
 		return
 	}
-	for a := range r.names {
-		if _, ok := r.asns[a]; ok {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	for a := range r.seen {
+		if entryDone(r.asns[a]) {
 			continue
 		}
-		r.asns[a] = &entry{}
-		if r.queued[a] || r.closed {
+		if _, ok := r.asns[a]; !ok {
+			r.asns[a] = &entry{}
+		}
+		if r.queued[a] {
 			continue
 		}
 		select {
@@ -191,36 +232,40 @@ func (r *Resolver) resolveOne(a netip.Addr) {
 	ctx, cancel := context.WithTimeout(r.ctx, r.lookupT)
 	defer cancel()
 
-	// A re-queued address (SetASN) whose name is already resolved only needs the Cymru
-	// query — repeating the PTR lookup would double the DNS traffic for nothing.
 	r.mu.Lock()
-	needPTR := true
-	if e := r.names[a]; e != nil && e.done {
-		needPTR = false
-	}
+	needPTR := r.lookupNames && !entryDone(r.names[a])
 	r.mu.Unlock()
 
 	if needPTR {
 		names, err := r.res.LookupAddr(ctx, a.String())
-		name := ""
-		if err == nil && len(names) > 0 {
-			name = strings.TrimSuffix(names[0], ".")
+		switch {
+		case err == nil:
+			name := ""
+			if len(names) > 0 {
+				name = strings.TrimSuffix(names[0], ".")
+			}
+			r.storeDone(r.names, a, name)
+		case isNotFound(err):
+			// NXDOMAIN is a final answer; cache it so the address is not queried again.
+			r.storeDone(r.names, a, "")
 		}
-		r.mu.Lock()
-		if e := r.names[a]; e != nil {
-			e.value, e.done = name, true
-		}
-		r.mu.Unlock()
+		// Any other error is transient: leave the entry undone so a later Enqueue retries.
 	}
 
-	if r.asnOn.Load() {
-		asn := lookupASN(ctx, r.res, a)
-		r.mu.Lock()
-		ae := r.asns[a]
-		if ae != nil {
-			ae.value, ae.done = asn, true
+	r.mu.Lock()
+	needASN := r.asnOn.Load() && !entryDone(r.asns[a])
+	if needASN {
+		if _, ok := r.asns[a]; !ok {
+			r.asns[a] = &entry{}
 		}
-		r.mu.Unlock()
+	}
+	r.mu.Unlock()
+
+	if needASN {
+		asn, final := lookupASN(ctx, r.res, a)
+		if final {
+			r.storeDone(r.asns, a, asn)
+		}
 	}
 
 	r.mu.Lock()
@@ -228,21 +273,42 @@ func (r *Resolver) resolveOne(a netip.Addr) {
 	r.mu.Unlock()
 }
 
+// storeDone writes a final lookup result under the mutex.
+func (r *Resolver) storeDone(m map[netip.Addr]*entry, a netip.Addr, value string) {
+	r.mu.Lock()
+	e := m[a]
+	if e == nil {
+		e = &entry{}
+		m[a] = e
+	}
+	e.value, e.done = value, true
+	r.mu.Unlock()
+}
+
+func isNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
+}
+
 // lookupASN performs a Team Cymru query (origin.asn.cymru.com), the standard for mtr --aslookup.
-func lookupASN(ctx context.Context, res *net.Resolver, a netip.Addr) string {
-	q := asnQuery(a)
-	txts, err := res.LookupTXT(ctx, q)
-	if err != nil || len(txts) == 0 {
-		return ""
+// The second result reports whether the answer is final (including a negative one); a
+// transient DNS error returns false so the lookup can be retried later.
+func lookupASN(ctx context.Context, q dnsQuerier, a netip.Addr) (string, bool) {
+	txts, err := q.LookupTXT(ctx, asnQuery(a))
+	if err != nil {
+		return "", isNotFound(err)
+	}
+	if len(txts) == 0 {
+		return "", true
 	}
 	f := strings.Fields(txts[0])
 	if len(f) == 0 {
-		return ""
+		return "", true
 	}
 	if !strings.HasPrefix(f[0], "AS") {
-		return "AS" + f[0]
+		return "AS" + f[0], true
 	}
-	return f[0]
+	return f[0], true
 }
 
 // asnQuery builds the Team Cymru query name: reversed octets for IPv4, reversed

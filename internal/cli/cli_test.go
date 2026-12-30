@@ -3,8 +3,11 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
+	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,6 +17,16 @@ import (
 	"wtr/internal/render"
 	"wtr/internal/trace"
 )
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func TestWriteReportPropagatesError(t *testing.T) {
+	if err := writeReport(failingWriter{}, trace.View{}, render.Options{}); err == nil {
+		t.Error("a report write error must be returned instead of ignored")
+	}
+}
 
 func TestNormalizeDNSServer(t *testing.T) {
 	cases := []struct {
@@ -152,6 +165,68 @@ func TestParseArgsFamilyAndBind(t *testing.T) {
 	}
 	if _, _, _, _, err := parseArgs([]string{"-4", "-6", "8.8.8.8"}); err == nil {
 		t.Error("-4 and -6 must conflict")
+	}
+}
+
+func TestParseArgsRejectsBindFamilyMismatch(t *testing.T) {
+	bad := [][]string{
+		{"-4", "-B", "::1", "8.8.8.8"},
+		{"-6", "-B", "192.0.2.1", "::1"},
+		{"-B", "::1", "8.8.8.8"},
+		{"-B", "192.0.2.1", "::1"},
+		{"-6", "-B", "::ffff:192.0.2.1", "::1"},
+	}
+	for _, args := range bad {
+		if _, _, _, _, err := parseArgs(args); err == nil || err == flag.ErrHelp {
+			t.Errorf("parseArgs(%v): no error received (%v)", args, err)
+		}
+	}
+
+	// An IPv4-mapped address is an IPv4 source, not an IPv6 one.
+	opt, _, _, _, err := parseArgs([]string{"-B", "::ffff:192.0.2.1", "8.8.8.8"})
+	if err != nil {
+		t.Fatalf("parseArgs with an IPv4-mapped bind: %v", err)
+	}
+	if opt.Src != netip.MustParseAddr("192.0.2.1") {
+		t.Errorf("Src=%s, want unmapped 192.0.2.1", opt.Src)
+	}
+}
+
+func TestParseArgsInterfaceIPv6OnlyAndKnownIndex(t *testing.T) {
+	if _, _, _, _, err := parseArgs([]string{"-I", "4294967295", "8.8.8.8"}); err == nil {
+		t.Error("an unknown numeric interface index must be rejected")
+	}
+
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		t.Fatalf("net.Interfaces: %v", err)
+	}
+	if len(ifaces) == 0 {
+		t.Skip("no network interfaces available")
+	}
+	idx := strconv.Itoa(ifaces[0].Index)
+
+	for _, args := range [][]string{
+		{"-4", "-I", idx, "8.8.8.8"},
+		{"-I", idx, "8.8.8.8"},
+	} {
+		if _, _, _, _, err := parseArgs(args); err == nil {
+			t.Errorf("parseArgs(%v): -I must be rejected for IPv4", args)
+		}
+	}
+
+	opt, _, _, _, err := parseArgs([]string{"-6", "-I", idx, "::1"})
+	if err != nil {
+		t.Fatalf("parseArgs with -I for IPv6: %v", err)
+	}
+	if opt.IfIndex != uint32(ifaces[0].Index) {
+		t.Errorf("IfIndex=%d, want %d", opt.IfIndex, ifaces[0].Index)
+	}
+
+	// For a hostname without -4/-6 the family is only known after resolution;
+	// trace.New performs the IPv4 check.
+	if _, _, _, _, err := parseArgs([]string{"-I", idx, "example.com"}); err != nil {
+		t.Errorf("parseArgs must defer the family check for hostnames: %v", err)
 	}
 }
 

@@ -2,11 +2,71 @@ package dnsx
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
 	"time"
 )
+
+// fakeQuerier records lookups and returns scripted answers instead of touching the network.
+type fakeQuerier struct {
+	mu       sync.Mutex
+	ptrCalls int
+	txtCalls int
+	ptrFn    func(call int, addr string) ([]string, error)
+	txtFn    func(call int, name string) ([]string, error)
+}
+
+func (f *fakeQuerier) LookupAddr(_ context.Context, addr string) ([]string, error) {
+	f.mu.Lock()
+	f.ptrCalls++
+	n := f.ptrCalls
+	fn := f.ptrFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(n, addr)
+	}
+	return []string{"router.example."}, nil
+}
+
+func (f *fakeQuerier) LookupTXT(_ context.Context, name string) ([]string, error) {
+	f.mu.Lock()
+	f.txtCalls++
+	n := f.txtCalls
+	fn := f.txtFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(n, name)
+	}
+	return []string{"64500 | 192.0.2.0/24 | ZZ | test | 0 | 192.0.2.0/24"}, nil
+}
+
+func (f *fakeQuerier) counts() (ptr, txt int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ptrCalls, f.txtCalls
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// idle reports that no worker currently has a queued job for the address.
+func (r *Resolver) idle(a netip.Addr) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return !r.queued[a]
+}
 
 func TestASNQueryNames(t *testing.T) {
 	cases := []struct {
@@ -50,6 +110,7 @@ func TestSetASNRequeuesSeenAddresses(t *testing.T) {
 	r := &Resolver{
 		names:  map[netip.Addr]*entry{},
 		asns:   map[netip.Addr]*entry{},
+		seen:   map[netip.Addr]struct{}{},
 		queued: map[netip.Addr]bool{},
 		queue:  make(chan netip.Addr, 16),
 	}
@@ -61,6 +122,7 @@ func TestSetASNRequeuesSeenAddresses(t *testing.T) {
 	// resolveOne has finished them.
 	for _, a := range []netip.Addr{a1, a2} {
 		r.names[a] = &entry{value: "example.", done: true}
+		r.seen[a] = struct{}{}
 	}
 
 	r.SetASN(true)
@@ -99,6 +161,7 @@ func TestWaitIdempotent(t *testing.T) {
 	r := &Resolver{
 		names:  map[netip.Addr]*entry{},
 		asns:   map[netip.Addr]*entry{},
+		seen:   map[netip.Addr]struct{}{},
 		queued: map[netip.Addr]bool{},
 		queue:  make(chan netip.Addr, 1),
 	}
@@ -122,6 +185,7 @@ func TestConcurrentSetASNWithReaders(t *testing.T) {
 	defer cancel()
 	r := New(ctx, Config{
 		Workers:       2,
+		LookupNames:   true,
 		ASNLookup:     false,
 		LookupTimeout: 50 * time.Millisecond,
 		Server:        "127.0.0.1:9", // discard: nothing listens, lookups fail fast
@@ -155,4 +219,151 @@ func TestConcurrentSetASNWithReaders(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+// TestCachesCompletedLookups is the regression test for the ASN re-query bug: every reply
+// calls Enqueue again, and completed addresses must not be queued or looked up once more.
+func TestCachesCompletedLookups(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	q := &fakeQuerier{}
+	r := newResolver(ctx, Config{Workers: 1, LookupNames: true, ASNLookup: true}, q)
+	t.Cleanup(r.Wait)
+
+	a := netip.MustParseAddr("192.0.2.1")
+	r.Enqueue(a)
+	waitFor(t, "name and ASN", func() bool {
+		return r.Name(a) == "router.example" && r.Asn(a) == "AS64500" && r.idle(a)
+	})
+
+	for i := 0; i < 10; i++ {
+		r.Enqueue(a)
+	}
+	r.Wait()
+
+	if ptr, txt := q.counts(); ptr != 1 || txt != 1 {
+		t.Errorf("lookups after repeated Enqueue: PTR=%d TXT=%d, want 1 and 1", ptr, txt)
+	}
+}
+
+// TestLookupNamesDisabledSkipsPTR covers -a without reverse names: the worker must query
+// only Team Cymru, and no PTR request may leave the machine.
+func TestLookupNamesDisabledSkipsPTR(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	q := &fakeQuerier{}
+	r := newResolver(ctx, Config{Workers: 1, LookupNames: false, ASNLookup: true}, q)
+	t.Cleanup(r.Wait)
+
+	a := netip.MustParseAddr("192.0.2.1")
+	r.Enqueue(a)
+	waitFor(t, "ASN only", func() bool { return r.Asn(a) == "AS64500" && r.idle(a) })
+	r.Wait()
+
+	if ptr, txt := q.counts(); ptr != 0 || txt != 1 {
+		t.Errorf("lookups with names disabled: PTR=%d TXT=%d, want 0 and 1", ptr, txt)
+	}
+	if got := r.Name(a); got != "" {
+		t.Errorf("Name(%s) = %q with names disabled, want empty", a, got)
+	}
+}
+
+// TestSetASNQueuesSeenAddressesWithoutNames checks the TUI path: addresses seen while
+// both lookups were off are remembered separately from PTR names, so toggling ASN on
+// still works when reverse DNS is disabled.
+func TestSetASNQueuesSeenAddressesWithoutNames(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	q := &fakeQuerier{}
+	r := newResolver(ctx, Config{Workers: 1, LookupNames: false, ASNLookup: false}, q)
+	t.Cleanup(r.Wait)
+
+	a := netip.MustParseAddr("192.0.2.1")
+	r.Enqueue(a)
+	if ptr, txt := q.counts(); ptr != 0 || txt != 0 {
+		t.Fatalf("Enqueue with both lookups off made requests: PTR=%d TXT=%d", ptr, txt)
+	}
+
+	r.SetASN(true)
+	waitFor(t, "ASN after SetASN", func() bool { return r.Asn(a) == "AS64500" && r.idle(a) })
+	r.Wait()
+
+	if ptr, txt := q.counts(); ptr != 0 || txt != 1 {
+		t.Errorf("lookups after SetASN: PTR=%d TXT=%d, want 0 and 1", ptr, txt)
+	}
+}
+
+// TestTransientLookupFailuresRetry: a timeout/refused query must not be cached as a final
+// answer; the next Enqueue retries it, while a successful one is never repeated.
+func TestTransientLookupFailuresRetry(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	q := &fakeQuerier{
+		ptrFn: func(call int, _ string) ([]string, error) {
+			if call == 1 {
+				return nil, errors.New("temporary DNS failure")
+			}
+			return []string{"retry.example."}, nil
+		},
+		txtFn: func(call int, _ string) ([]string, error) {
+			if call == 1 {
+				return nil, errors.New("temporary DNS failure")
+			}
+			return []string{"64500 | 192.0.2.0/24"}, nil
+		},
+	}
+	r := newResolver(ctx, Config{Workers: 1, LookupNames: true, ASNLookup: true}, q)
+	t.Cleanup(r.Wait)
+
+	a := netip.MustParseAddr("192.0.2.1")
+	r.Enqueue(a)
+	waitFor(t, "first failed attempt", func() bool {
+		ptr, txt := q.counts()
+		return ptr == 1 && txt == 1 && r.idle(a)
+	})
+	if r.Name(a) != "" || r.Asn(a) != "" {
+		t.Fatalf("failed lookup was cached as final: name=%q asn=%q", r.Name(a), r.Asn(a))
+	}
+
+	r.Enqueue(a)
+	waitFor(t, "retry result", func() bool {
+		return r.Name(a) == "retry.example" && r.Asn(a) == "AS64500" && r.idle(a)
+	})
+	r.Wait()
+
+	if ptr, txt := q.counts(); ptr != 2 || txt != 2 {
+		t.Errorf("lookups after one retry: PTR=%d TXT=%d, want 2 and 2", ptr, txt)
+	}
+}
+
+// TestNotFoundAnswersCached: NXDOMAIN is a final negative answer, unlike a transient
+// failure, so a later Enqueue must not repeat the query.
+func TestNotFoundAnswersCached(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	notFound := func(int, string) ([]string, error) {
+		return nil, &net.DNSError{Err: "no such host", IsNotFound: true}
+	}
+	q := &fakeQuerier{ptrFn: notFound, txtFn: notFound}
+	r := newResolver(ctx, Config{Workers: 1, LookupNames: true, ASNLookup: true}, q)
+	t.Cleanup(r.Wait)
+
+	a := netip.MustParseAddr("192.0.2.1")
+	r.Enqueue(a)
+	waitFor(t, "negative answers", func() bool {
+		ptr, txt := q.counts()
+		return ptr == 1 && txt == 1 && r.idle(a)
+	})
+	if r.Name(a) != "" || r.Asn(a) != "" {
+		t.Fatalf("negative answer produced data: name=%q asn=%q", r.Name(a), r.Asn(a))
+	}
+
+	for i := 0; i < 5; i++ {
+		r.Enqueue(a)
+	}
+	r.Wait()
+
+	if ptr, txt := q.counts(); ptr != 1 || txt != 1 {
+		t.Errorf("lookups after caching NXDOMAIN: PTR=%d TXT=%d, want 1 and 1", ptr, txt)
+	}
 }

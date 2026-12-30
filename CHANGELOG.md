@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-30
+
 ### Fixed
 
 - Ctrl+C in the interactive mode no longer closes ICMP handles while a worker may still
@@ -14,11 +16,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   handles only after its workers have returned.
 - A closed key-input channel no longer spins the TUI loop at 100% CPU; the program now
   shuts down cleanly when stdin reaches EOF or fails.
+- Reverse DNS and ASN lookups are no longer repeated for every reply: final results,
+  including negative answers, are cached per address, while transient DNS failures are
+  retried on a later cycle.
+- `-B/--bind` now rejects an address from the wrong family for the target instead of
+  being silently ignored.
+- `-I/--interface` now reports an error for IPv4 targets and for unknown numeric
+  interface indexes instead of silently probing through a different interface.
+- Writing the report now returns a non-zero exit code when stdout fails, matching JSON
+  mode, instead of silently reporting success.
+- JSON output now always emits `hops` and each hop's `names` as arrays (`[]`) instead of
+  `null` when empty.
 
 ### Changed
 
 - `q` and Ctrl+C in the interactive mode now exit immediately instead of waiting up to
   the probe timeout (`-t`) for an in-flight `IcmpSendEcho2` call.
+- `-n/--no-dns` now disables only reverse-name lookups: with `-a` (or the TUI `a` key
+  when `-a` is enabled) ASN values are still collected without PTR queries.
+- The report header now includes the target (original input and resolved address), the
+  interface and the number of completed cycles.
+- The documented and module-required Go version is now synchronized at 1.24+.
 
 ## [1.0.5] - 2026-12-16
 
@@ -85,7 +103,8 @@ Behavior of every flag and the JSON schema (`wtr/1`) is unchanged.
   interface binding, configurable interval, timeout, payload size and parallel handles.
 - Encoding fixes for non-ASCII output.
 
-[Unreleased]: https://github.com/pahaone/wtr/compare/v1.0.5...HEAD
+[Unreleased]: https://github.com/pahaone/wtr/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/pahaone/wtr/compare/v1.0.5...v1.1.0
 [1.0.5]: https://github.com/pahaone/wtr/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/pahaone/wtr/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/pahaone/wtr/releases/tag/v1.0.3

@@ -50,6 +50,9 @@ func InterfaceLUID(ifIndex uint32) (uint64, error) {
 // InterfaceByFlag parses the --interface value: an index or a name ("Ethernet", "Wi-Fi").
 func InterfaceByFlag(s string) (uint32, error) {
 	if idx, err := strconv.ParseUint(s, 10, 32); err == nil {
+		if _, _, lerr := interfaceLUIDAndName(uint32(idx)); lerr != nil {
+			return 0, fmt.Errorf("probe: unknown interface %q: %w", s, lerr)
+		}
 		return uint32(idx), nil
 	}
 	iface, err := net.InterfaceByName(s)

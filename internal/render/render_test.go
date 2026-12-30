@@ -33,15 +33,16 @@ func sampleView() trace.View {
 		return hv
 	}
 	return trace.View{
-		Target:     netip.MustParseAddr("93.184.216.34"),
-		TargetName: "example.com",
-		Family:     probe.Family4,
-		Iface:      "Ethernet",
-		IfIndex:    12,
-		Cycle:      3,
-		Reached:    true,
-		Started:    time.Now().Add(-3 * time.Second),
-		Elapsed:    3 * time.Second,
+		Target:      netip.MustParseAddr("93.184.216.34"),
+		TargetInput: "example.com",
+		TargetName:  "example.com",
+		Family:      probe.Family4,
+		Iface:       "Ethernet",
+		IfIndex:     12,
+		Cycle:       3,
+		Reached:     true,
+		Started:     time.Now().Add(-3 * time.Second),
+		Elapsed:     3 * time.Second,
 		Hops: []trace.HopView{
 			mk(1, "192.168.1.1", "router.lan", []time.Duration{time.Millisecond, 2 * time.Millisecond}, 0),
 			mk(2, "10.10.0.1", "", []time.Duration{9 * time.Millisecond}, 1),
@@ -129,7 +130,13 @@ func TestReportFormat(t *testing.T) {
 	if !strings.Contains(rep, "HOSTS:") {
 		t.Error("no HOSTS: line")
 	}
-	for _, want := range []string{"  1.|-- ", "  3.|-- ", "|-- 93.184.216.34 (example.com)", "|-- 192.168.1.1 (router.lan)"} {
+	for _, want := range []string{
+		"Target: example.com (93.184.216.34)",
+		"Interface: Ethernet (if 12)",
+		"Cycles: 3",
+		"  1.|-- ", "  3.|-- ",
+		"|-- 93.184.216.34 (example.com)", "|-- 192.168.1.1 (router.lan)",
+	} {
 		if !strings.Contains(rep, want) {
 			t.Errorf("the report is missing %q:\n%s", want, rep)
 		}
@@ -140,6 +147,19 @@ func TestReportFormat(t *testing.T) {
 	}
 	if !strings.Contains(Report(v, Options{ShowNames: true, Wide: true}), "HOSTS:") {
 		t.Error("--wide must print the report too")
+	}
+}
+
+func TestReportTargetLabel(t *testing.T) {
+	v := sampleView()
+	v.TargetInput = "93.184.216.34"
+	if got := Report(v, Options{ShowNames: true}); !strings.Contains(got, "Target: 93.184.216.34 (example.com)") {
+		t.Errorf("an IP target should keep its reverse name in the header:\n%s", got)
+	}
+	v.TargetInput = "example.com"
+	v.TargetName = "reverse.example.net"
+	if got := Report(v, Options{}); !strings.Contains(got, "Target: example.com (93.184.216.34)") {
+		t.Errorf("the original target string must be kept separately from the PTR name:\n%s", got)
 	}
 }
 
@@ -190,6 +210,38 @@ func TestJSONNoDNSNames(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"addrs":["192.168.1.1"]`) {
 		t.Errorf("compact JSON:\n%s", data)
+	}
+}
+
+// JSON consumers should always receive arrays for hops/names, never null.
+func TestJSONEmptyArrays(t *testing.T) {
+	v := sampleView()
+	v.Hops = nil
+	data, err := JSON(v, false)
+	if err != nil {
+		t.Fatalf("JSON: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if hops, ok := doc["hops"].([]any); !ok || len(hops) != 0 {
+		t.Errorf("empty hops = %#v, want []", doc["hops"])
+	}
+
+	v = sampleView()
+	v.Hops = v.Hops[:1]
+	v.Hops[0].Names = nil
+	data, err = JSON(v, false)
+	if err != nil {
+		t.Fatalf("JSON: %v", err)
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	hop := doc["hops"].([]any)[0].(map[string]any)
+	if names, ok := hop["names"].([]any); !ok || len(names) != 0 {
+		t.Errorf("nil names = %#v, want []", hop["names"])
 	}
 }
 

@@ -218,6 +218,28 @@ func truncate(s string, w int) string {
 	return string(r[:w-1]) + "…"
 }
 
+// targetLabel describes the target for the report header: the original user input,
+// the resolved address and the reverse name are kept distinct instead of conflating them.
+func targetLabel(v trace.View) string {
+	addr := ""
+	if v.Target.IsValid() {
+		addr = v.Target.String()
+	}
+	switch {
+	case v.TargetInput != "" && addr != "" && v.TargetInput != addr:
+		return fmt.Sprintf("%s (%s)", v.TargetInput, addr)
+	case addr != "":
+		if v.TargetName != "" && v.TargetName != addr {
+			return fmt.Sprintf("%s (%s)", addr, v.TargetName)
+		}
+		return addr
+	case v.TargetInput != "":
+		return v.TargetInput
+	default:
+		return "?"
+	}
+}
+
 // Report prints the result in mtr --report style.
 func Report(v trace.View, o Options) string {
 	hostname, err := os.Hostname()
@@ -226,6 +248,9 @@ func Report(v trace.View, o Options) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Start: %s\n", v.Started.Format(time.RFC3339))
+	fmt.Fprintf(&b, "Target: %s\n", targetLabel(v))
+	fmt.Fprintf(&b, "Interface: %s (if %d)\n", orNone(v.Iface), v.IfIndex)
+	fmt.Fprintf(&b, "Cycles: %d\n", v.Cycle)
 	head := fmt.Sprintf("HOSTS: %-24s", truncate(hostname, 24))
 	cols := []colSpec{
 		{"Loss%", 7}, {"Snt", 5}, {"Last", 6}, {"Avg", 6}, {"Best", 6}, {"Wrst", 6}, {"StDev", 6},
@@ -318,11 +343,16 @@ func JSON(v trace.View, indent bool) ([]byte, error) {
 	doc.Target.Fam = probe.Family(v.Family).String()
 	doc.Iface.Name = v.Iface
 	doc.Iface.Index = v.IfIndex
+	doc.Hops = make([]jsonHop, 0, len(v.Hops))
 	for _, h := range v.Hops {
+		names := h.Names
+		if names == nil {
+			names = []string{}
+		}
 		jh := jsonHop{
 			TTL:        h.TTL,
 			Addrs:      make([]string, 0, len(h.Addrs)),
-			Names:      h.Names,
+			Names:      names,
 			ASNs:       h.Asns,
 			Flags:      h.Flags,
 			Status:     h.Status,
