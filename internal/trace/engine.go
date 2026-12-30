@@ -75,7 +75,7 @@ type Engine struct {
 	pending sync.WaitGroup
 
 	// closeOnce guards against double-closing the ICMP handles: New() closes on a
-	// setup error and cli.Run defers Close() again, and Run() defers Close() too.
+	// setup error, Run() defers Close(), and a caller may still call Close() explicitly.
 	closeOnce sync.Once
 
 	mu         sync.Mutex
@@ -191,8 +191,7 @@ func (e *Engine) Route() probe.RouteInfo { return e.route }
 // finish delivering the late replies tied to probes that were still in flight when
 // ctx was cancelled — closing a handle mid-delivery crashes inside IcmpCloseHandle
 // (see closeDrainDelay). The delay is paid only once (closeOnce) and only if probes
-// were actually dispatched: Run defers Close and the caller defers it again, so without
-// these two conditions every normal exit slept through closeDrainDelay twice.
+// were actually dispatched, so an extra caller-side Close after Run is an instant no-op.
 func (e *Engine) Close() error {
 	e.closeOnce.Do(func() {
 		if e.probing.Load() {

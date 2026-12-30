@@ -1,13 +1,18 @@
 package cli
 
 import (
+	"bytes"
+	"context"
 	"flag"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"wtr/internal/probe"
+	"wtr/internal/render"
+	"wtr/internal/trace"
 )
 
 func TestNormalizeDNSServer(t *testing.T) {
@@ -197,5 +202,68 @@ func TestParseArgsClampsTimings(t *testing.T) {
 func TestParseArgsVersionIsHelp(t *testing.T) {
 	if _, _, _, _, err := parseArgs([]string{"--version"}); err != flag.ErrHelp {
 		t.Errorf("--version must finish like help, got %v", err)
+	}
+}
+
+// fakeTUIConsole supplies the interactive loop with scripted keys instead of a real
+// Windows console.
+type fakeTUIConsole struct {
+	keys <-chan rune
+}
+
+func (fakeTUIConsole) RawInput() {}
+
+func (f fakeTUIConsole) Keys(context.Context) <-chan rune { return f.keys }
+
+func (fakeTUIConsole) Size() (cols, rows int) { return 100, 30 }
+
+// TestInteractiveQuitDoesNotWaitForEngine covers the three ways the TUI can leave before
+// the probing engine finishes: q, Ctrl+C and stdin closing. In every case the loop must
+// return immediately and must not wait for the engine (the runDone channel here is never
+// closed, modelling a worker still blocked inside IcmpSendEcho2 for up to -t).
+// The engine owns its handles through Run's deferred Close, so quitting early is safe.
+func TestInteractiveQuitDoesNotWaitForEngine(t *testing.T) {
+	cases := []struct {
+		name    string
+		trigger func(cancel context.CancelFunc, keys chan rune)
+	}{
+		{"q key", func(context.CancelFunc, chan rune) {}},
+		{"ctrl-c", func(cancel context.CancelFunc, _ chan rune) { cancel() }},
+		{"keys channel closed", func(_ context.CancelFunc, keys chan rune) { close(keys) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			keys := make(chan rune, 1)
+			if tc.name == "q key" {
+				keys <- 'q'
+			}
+			tc.trigger(cancel, keys)
+
+			done := make(chan struct{}) // never closed: models a still-running engine
+			var stopped atomic.Bool
+			var out bytes.Buffer
+			ret := make(chan int, 1)
+			go func() {
+				ret <- interactive(ctx, func() { stopped.Store(true) }, &trace.Engine{},
+					fakeTUIConsole{keys: keys}, nil, render.Options{}, &out, done)
+			}()
+
+			select {
+			case code := <-ret:
+				if code != 0 {
+					t.Errorf("interactive returned %d, want 0", code)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("interactive did not return while the engine was still busy")
+			}
+			if !stopped.Load() {
+				t.Error("stopRun was not called on quit")
+			}
+			if out.Len() == 0 {
+				t.Error("nothing was drawn to the output")
+			}
+		})
 	}
 }

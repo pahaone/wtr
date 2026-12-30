@@ -94,7 +94,11 @@ func Run(args []string) int {
 		fmt.Fprintf(os.Stderr, "wtr: %v\n", err)
 		return 1
 	}
-	defer eng.Close()
+	// Engine.Run owns eng.Close: it joins the workers before releasing the handles.
+	// Do not defer Close here as well: on an immediate TUI quit the run goroutine may
+	// still be blocked inside IcmpSendEcho2, and closing its handles from this goroutine
+	// would free memory iphlpapi is still writing into. Report/JSON wait for runDone;
+	// the TUI returns right after restoring the console, and the process exits.
 
 	runDone := make(chan struct{})
 	go func() {
@@ -106,7 +110,7 @@ func Run(args []string) int {
 
 	switch m {
 	case modeInteractive:
-		return interactive(runCtx, cancelRun, eng, con, dns, ropts, runDone)
+		return interactive(runCtx, cancelRun, eng, con, dns, ropts, os.Stdout, runDone)
 	case modeJSON:
 		<-runDone
 		flushDNS(dns)
@@ -187,10 +191,17 @@ func paint(w io.Writer, frame string) {
 	fmt.Fprintf(w, "\x1b[H%s\x1b[J", frame)
 }
 
-func interactive(ctx context.Context, stopRun context.CancelFunc, eng *trace.Engine, con *console.Console, dns *dnsx.Resolver, o render.Options, done <-chan struct{}) int {
+// tuiConsole is the part of console.Console used by the interactive loop. It is an
+// interface so the quit paths can be tested without a real console.
+type tuiConsole interface {
+	RawInput()
+	Keys(context.Context) <-chan rune
+	Size() (cols, rows int)
+}
+
+func interactive(ctx context.Context, stopRun context.CancelFunc, eng *trace.Engine, con tuiConsole, dns *dnsx.Resolver, o render.Options, out io.Writer, done <-chan struct{}) int {
 	con.RawInput()
 	keys := con.Keys(ctx)
-	out := os.Stdout
 
 	fmt.Fprint(out, "\x1b[2J\x1b[H\x1b[?25l") // clear the screen, hide the cursor
 	defer fmt.Fprint(out, "\x1b[?25h\n")
@@ -210,18 +221,28 @@ func interactive(ctx context.Context, stopRun context.CancelFunc, eng *trace.Eng
 			draw()
 			return 0
 		case <-ctx.Done():
+			// Ctrl+C (or a cancelled parent context): cancel probing and leave right
+			// away. Engine.Run still owns Close and will only release the handles after
+			// its workers return, so returning here cannot race with IcmpSendEcho2.
+			stopRun()
 			draw()
 			return 0
-		case k := <-keys:
+		case k, ok := <-keys:
+			if !ok {
+				// stdin reached EOF or failed: no more input can arrive. Shut down
+				// instead of spinning on the closed channel (a receive from it is
+				// always ready and yields a zero rune).
+				stopRun()
+				draw()
+				return 0
+			}
 			switch k {
 			case 'q', 'Q':
-				// "q" must shut the engine down the same way Ctrl+C does: cancel the run
-				// context, then wait for the Run goroutine to finish (it drains and closes
-				// the ICMP handles on its way out). Returning straight away would let
-				// os.Exit kill that goroutine mid-flight — the probes just stop without the
-				// process ever completing its shutdown.
+				// Do not wait for <-done: an in-flight IcmpSendEcho2 call is blocking
+				// and may take up to -t to return. The console is restored by the
+				// defers above and the process exits; Engine.Run's own deferred Close
+				// still handles cleanup when cli.Run is used in-process.
 				stopRun()
-				<-done
 				draw()
 				return 0
 			case 'n', 'N':
