@@ -13,3 +13,6 @@
 # IDE folders (if you use VS Code or GoLand)
 .vscode/
 .idea/
+
+# Local agent instructions
+AGENTS.md
