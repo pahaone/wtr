@@ -1,0 +1,3 @@
+# Keep text files LF on every platform (Windows checkouts with core.autocrlf=true
+# otherwise turn every Go file CRLF and make `gofmt -l` fail in CI).
+* text=auto eol=lf
